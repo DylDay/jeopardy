@@ -1,0 +1,10 @@
+{
+  "description": "Play and customize interactive Jeopardy games with multiple players, editable questions, and a Super Smash Bros. Ultimate-inspired design for hosting trivia competitions.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
