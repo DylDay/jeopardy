@@ -1,4 +1,4 @@
-import { ChangeEvent, useMemo, useState } from 'react'
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react'
 import squidIcon from './assets/squid-icon.png'
 import phantomThievesLogo from './assets/phantom-thieves-logo.png'
 import slideInSound from './assets/se_system_slide_in.wav'
@@ -12,9 +12,30 @@ type Category = { name: string; clues: Clue[] }
 type Player = { id: number; name: string; score: number; avatar: string }
 type BoardSet = { id: string; name: string; categories: Category[]; values: number[]; finalClue: Clue }
 type Theme = 'smash' | 'splatoon' | 'persona' | 'jeopardy'
+type GameSnapshot = { players: Player[]; played: string[]; wagers: Record<number, number> }
+type HistoryEntry = GameSnapshot & { id: number; label: string }
+type SavedProgress = {
+  version: 1
+  categories: Category[]
+  clueValues: number[]
+  finalClue: Clue
+  boardName: string
+  activeBoardId: string | null
+  players: Player[]
+  played: string[]
+  wagers: Record<number, number>
+  timerEnabled: boolean
+  timerDuration: number
+  timerWarning: boolean
+}
 
 const defaultValues = [100, 200, 300, 400, 500]
 const avatarColors = ['#ef3340', '#2878ff', '#ffc928', '#46c776', '#a75cff', '#ff7b29', '#20cde3', '#f05aa6']
+const defaultPlayers: Player[] = [
+  { id: 1, name: 'Player 1', score: 0, avatar: avatarColors[0] },
+  { id: 2, name: 'Player 2', score: 0, avatar: avatarColors[1] },
+]
+const progressKey = 'jeopardy-game-progress-v1'
 
 const starterCategories: Category[] = [
   'CATEGORY 1',
@@ -30,6 +51,24 @@ const starterCategories: Category[] = [
     answer: `Placeholder answer ${categoryIndex * 5 + clueIndex + 1}`,
   })),
 }))
+
+function copyCategories(categories: Category[]) {
+  return categories.map((category) => ({ ...category, clues: category.clues.map((clue) => ({ ...clue })) }))
+}
+
+function loadProgress(): SavedProgress | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(progressKey) || 'null')
+    const validCategories = Array.isArray(value?.categories) && value.categories.length > 0
+      && value.categories.every((category: Category) => typeof category?.name === 'string' && Array.isArray(category.clues))
+    const validPlayers = Array.isArray(value?.players) && value.players.length >= 2
+      && value.players.every((player: Player) => typeof player?.id === 'number' && typeof player?.score === 'number')
+    if (value?.version !== 1 || !validCategories || !validPlayers || !Array.isArray(value.played) || !Array.isArray(value.clueValues)) return null
+    return value
+  } catch {
+    return null
+  }
+}
 
 function Icon({
   name,
@@ -67,15 +106,16 @@ function Avatar({ player, large = false }: { player: Player; large?: boolean }) 
 }
 
 export default function App() {
+  const restoredProgress = useMemo(loadProgress, [])
   const [theme, setTheme] = useState<Theme>(() => {
     const savedTheme = localStorage.getItem('jeopardy-theme')
     return savedTheme === 'splatoon' || savedTheme === 'persona' || savedTheme === 'jeopardy' ? savedTheme : 'smash'
   })
-  const [categories, setCategories] = useState(starterCategories)
-  const [clueValues, setClueValues] = useState(defaultValues)
-  const [finalClue, setFinalClue] = useState({ question: 'This is the placeholder Final Jeopardy question.', answer: 'The final placeholder answer' })
-  const [boardName, setBoardName] = useState('Question Set 1')
-  const [activeBoardId, setActiveBoardId] = useState<string | null>(null)
+  const [categories, setCategories] = useState(() => restoredProgress?.categories || copyCategories(starterCategories))
+  const [clueValues, setClueValues] = useState(() => restoredProgress?.clueValues || [...defaultValues])
+  const [finalClue, setFinalClue] = useState(() => restoredProgress?.finalClue || { question: 'This is the placeholder Final Jeopardy question.', answer: 'The final placeholder answer' })
+  const [boardName, setBoardName] = useState(() => restoredProgress?.boardName || 'Question Set 1')
+  const [activeBoardId, setActiveBoardId] = useState<string | null>(() => restoredProgress?.activeBoardId || null)
   const [savedBoards, setSavedBoards] = useState<BoardSet[]>(() => {
     try {
       return JSON.parse(localStorage.getItem('smash-jeopardy-boards') || '[]')
@@ -83,23 +123,75 @@ export default function App() {
       return []
     }
   })
-  const [players, setPlayers] = useState<Player[]>([
-    { id: 1, name: 'Player 1', score: 0, avatar: avatarColors[0] },
-    { id: 2, name: 'Player 2', score: 0, avatar: avatarColors[1] },
-  ])
-  const [played, setPlayed] = useState<Set<string>>(new Set())
+  const [players, setPlayers] = useState<Player[]>(() => restoredProgress?.players || defaultPlayers.map((player) => ({ ...player })))
+  const [played, setPlayed] = useState<Set<string>>(() => new Set(restoredProgress?.played || []))
   const [activeClue, setActiveClue] = useState<{ category: number; clue: number } | null>(null)
   const [answerVisible, setAnswerVisible] = useState(false)
+  const [clueClosing, setClueClosing] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editCategory, setEditCategory] = useState(0)
   const [finalOpen, setFinalOpen] = useState(false)
   const [finalAnswerVisible, setFinalAnswerVisible] = useState(false)
-  const [wagers, setWagers] = useState<Record<number, number>>({})
+  const [wagers, setWagers] = useState<Record<number, number>>(() => restoredProgress?.wagers || {})
+  const [history, setHistory] = useState<HistoryEntry[]>([])
+  const [timerEnabled, setTimerEnabled] = useState(() => restoredProgress?.timerEnabled ?? false)
+  const [timerDuration, setTimerDuration] = useState(() => restoredProgress?.timerDuration || 30)
+  const [timerWarning, setTimerWarning] = useState(() => restoredProgress?.timerWarning ?? true)
+  const [timeLeft, setTimeLeft] = useState(() => restoredProgress?.timerDuration || 30)
+  const [timerRunning, setTimerRunning] = useState(false)
+  const [presentationMode, setPresentationMode] = useState(false)
+  const closeTimerRef = useRef<number | null>(null)
+  const closingRef = useRef(false)
 
   const currentClue = activeClue ? categories[activeClue.category].clues[activeClue.clue] : null
   const currentValue = activeClue ? clueValues[activeClue.clue] : 0
   const allPlayed = played.size === categories.length * clueValues.length
   const leader = useMemo(() => Math.max(...players.map((player) => player.score)), [players])
+
+  function recordAction(label: string) {
+    setHistory((current) => [{
+      id: Date.now(),
+      label,
+      players: players.map((player) => ({ ...player })),
+      played: [...played],
+      wagers: { ...wagers },
+    }, ...current].slice(0, 12))
+  }
+
+  function undoLastAction() {
+    const previous = history[0]
+    if (!previous || clueClosing) return
+    setPlayers(previous.players.map((player) => ({ ...player })))
+    setPlayed(new Set(previous.played))
+    setWagers({ ...previous.wagers })
+    setHistory((current) => current.slice(1))
+  }
+
+  function playTimerWarning() {
+    if (!timerWarning) return
+    try {
+      const AudioContextClass = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioContextClass) return
+      const context = new AudioContextClass()
+      const oscillator = context.createOscillator()
+      const gain = context.createGain()
+      oscillator.frequency.value = 740
+      gain.gain.setValueAtTime(.08, context.currentTime)
+      gain.gain.exponentialRampToValueAtTime(.001, context.currentTime + .18)
+      oscillator.connect(gain)
+      gain.connect(context.destination)
+      oscillator.start()
+      oscillator.stop(context.currentTime + .18)
+      oscillator.addEventListener('ended', () => void context.close())
+    } catch {
+      // Audio warnings are optional and can be blocked by the browser.
+    }
+  }
+
+  function resetQuestionTimer() {
+    setTimerRunning(false)
+    setTimeLeft(timerDuration)
+  }
 
   function selectClue(category: number, clue: number) {
     const key = `${category}-${clue}`
@@ -108,23 +200,40 @@ export default function App() {
     if (selectSound) void new Audio(selectSound).play().catch(() => undefined)
     setActiveClue({ category, clue })
     setAnswerVisible(false)
+    setClueClosing(false)
+    closingRef.current = false
+    setTimerRunning(false)
+    setTimeLeft(timerDuration)
   }
 
-  function closeClue(markPlayed = false) {
+  function closeClue(markPlayed = false, addHistory = true) {
+    if (closingRef.current) return
+    closingRef.current = true
+    setClueClosing(true)
+    setTimerRunning(false)
     if (activeClue && (theme === 'smash' || theme === 'splatoon')) {
       const backSound = theme === 'smash' ? slideOutSound : splatoonBackSound
       void new Audio(backSound).play().catch(() => undefined)
     }
     if (markPlayed && activeClue) {
+      if (addHistory) recordAction(`${categories[activeClue.category].name} · $${currentValue} completed`)
       setPlayed((previous) => new Set(previous).add(`${activeClue.category}-${activeClue.clue}`))
     }
-    setActiveClue(null)
-    setAnswerVisible(false)
+    closeTimerRef.current = window.setTimeout(() => {
+      setActiveClue(null)
+      setAnswerVisible(false)
+      setClueClosing(false)
+      closingRef.current = false
+      closeTimerRef.current = null
+    }, 300)
   }
 
   function scorePlayer(id: number, amount: number) {
+    if (closingRef.current) return
+    const player = players.find((item) => item.id === id)
+    recordAction(`${player?.name || 'Player'} ${amount >= 0 ? '+' : '−'}$${Math.abs(amount).toLocaleString()}`)
     setPlayers((current) => current.map((player) => player.id === id ? { ...player, score: player.score + amount } : player))
-    closeClue(true)
+    closeClue(true, false)
   }
 
   function addPlayer() {
@@ -219,7 +328,7 @@ export default function App() {
   function createBoard() {
     setActiveBoardId(null)
     setBoardName(`Question Set ${savedBoards.length + 1}`)
-    setCategories(starterCategories.map((category) => ({ ...category, clues: category.clues.map((clue) => ({ ...clue })) })))
+    setCategories(copyCategories(starterCategories))
     setClueValues([...defaultValues])
     setFinalClue({ question: 'This is the placeholder Final Jeopardy question.', answer: 'The final placeholder answer' })
     setPlayed(new Set())
@@ -227,6 +336,7 @@ export default function App() {
   }
 
   function resetGame() {
+    recordAction('Game scores and clues reset')
     setPlayed(new Set())
     setPlayers((current) => current.map((player) => ({ ...player, score: 0 })))
     setFinalAnswerVisible(false)
@@ -235,7 +345,29 @@ export default function App() {
 
   function scoreFinal(player: Player, direction: 1 | -1) {
     const wager = Math.max(0, Math.min(Math.abs(player.score), wagers[player.id] || 0))
+    recordAction(`${player.name} ${direction > 0 ? '+' : '−'}$${wager.toLocaleString()} · Final Jeopardy`)
     updatePlayer(player.id, { score: player.score + wager * direction })
+  }
+
+  function resetSavedProgress() {
+    if (!window.confirm('Reset the current game progress? Saved board templates will be kept.')) return
+    localStorage.removeItem(progressKey)
+    setActiveBoardId(null)
+    setBoardName('Question Set 1')
+    setCategories(copyCategories(starterCategories))
+    setClueValues([...defaultValues])
+    setFinalClue({ question: 'This is the placeholder Final Jeopardy question.', answer: 'The final placeholder answer' })
+    setPlayers(defaultPlayers.map((player) => ({ ...player })))
+    setPlayed(new Set())
+    setWagers({})
+    setHistory([])
+    setActiveClue(null)
+    setAnswerVisible(false)
+    setClueClosing(false)
+    closingRef.current = false
+    setFinalAnswerVisible(false)
+    setTimerRunning(false)
+    setTimeLeft(timerDuration)
   }
 
   function changeTheme(nextTheme: Theme) {
@@ -243,8 +375,82 @@ export default function App() {
     localStorage.setItem('jeopardy-theme', nextTheme)
   }
 
+  useEffect(() => {
+    const progress: SavedProgress = {
+      version: 1,
+      categories,
+      clueValues,
+      finalClue,
+      boardName,
+      activeBoardId,
+      players,
+      played: [...played],
+      wagers,
+      timerEnabled,
+      timerDuration,
+      timerWarning,
+    }
+    try {
+      localStorage.setItem(progressKey, JSON.stringify(progress))
+    } catch {
+      // Keep gameplay usable if browser storage is unavailable or full.
+    }
+  }, [activeBoardId, boardName, categories, clueValues, finalClue, played, players, timerDuration, timerEnabled, timerWarning, wagers])
+
+  useEffect(() => {
+    if (!timerEnabled || !timerRunning || !activeClue || clueClosing) return
+    const interval = window.setInterval(() => {
+      setTimeLeft((current) => {
+        const next = Math.max(0, current - 1)
+        if (next === 5) playTimerWarning()
+        if (next === 0) setTimerRunning(false)
+        return next
+      })
+    }, 1000)
+    return () => window.clearInterval(interval)
+  }, [activeClue, clueClosing, timerEnabled, timerRunning, timerWarning])
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current)
+  }, [])
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null
+      if (target?.matches('input, textarea, select, [contenteditable="true"]') || event.repeat) return
+      const key = event.key.toLowerCase()
+      if ((event.ctrlKey || event.metaKey) && key === 'z') {
+        event.preventDefault()
+        undoLastAction()
+        return
+      }
+      if (key === 'p') {
+        event.preventDefault()
+        setPresentationMode((current) => !current)
+        return
+      }
+      if (!activeClue || clueClosing) return
+      if (key === 'a' && !answerVisible) {
+        event.preventDefault()
+        setAnswerVisible(true)
+      } else if (key === 'escape' || key === 'b') {
+        event.preventDefault()
+        closeClue()
+      } else if (key === ' ' && timerEnabled) {
+        event.preventDefault()
+        if (timeLeft === 0) resetQuestionTimer()
+        else setTimerRunning((current) => !current)
+      } else if (key === 't' && timerEnabled) {
+        event.preventDefault()
+        resetQuestionTimer()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  })
+
   return (
-    <main className={`theme-${theme}`}>
+    <main className={`theme-${theme} ${presentationMode ? 'presentation-mode' : ''}`}>
       <div className="stage-background" aria-hidden="true">
         <i className="stage-shape shard-one" />
         <i className="stage-shape shard-two" />
@@ -268,24 +474,52 @@ export default function App() {
           </div>
         </div>
         <div className="header-actions">
-          <div className="theme-switch" aria-label="Choose visual theme">
+          <div className="theme-switch setup-control" aria-label="Choose visual theme">
             <button className={theme === 'smash' ? 'active' : ''} onClick={() => changeTheme('smash')} aria-pressed={theme === 'smash'}>SSBU</button>
             <button className={theme === 'splatoon' ? 'active' : ''} onClick={() => changeTheme('splatoon')} aria-pressed={theme === 'splatoon'}>Splatoon</button>
             <button className={theme === 'persona' ? 'active' : ''} onClick={() => changeTheme('persona')} aria-pressed={theme === 'persona'}>Persona 5</button>
             <button className={theme === 'jeopardy' ? 'active' : ''} onClick={() => changeTheme('jeopardy')} aria-pressed={theme === 'jeopardy'}>Jeopardy</button>
           </div>
-          <button className="button ghost" onClick={resetGame}><Icon name="reset" /> Reset</button>
-          <button className="button primary" onClick={() => setEditorOpen(true)}><Icon name="edit" /> Edit game</button>
+          <button className="button ghost setup-control" onClick={resetGame}><Icon name="reset" /> Reset</button>
+          <button className="button ghost presentation-toggle" onClick={() => setPresentationMode(true)}>Present</button>
+          <button className="button primary setup-control" onClick={() => setEditorOpen(true)}><Icon name="edit" /> Edit game</button>
         </div>
       </header>
+
+      {presentationMode && <button className="exit-presentation" onClick={() => setPresentationMode(false)}>Exit presentation <kbd>P</kbd></button>}
+
+      <section className="gameplay-toolbar" aria-label="Game controls">
+        <div className="undo-group">
+          <button className="button ghost compact-button" onClick={undoLastAction} disabled={!history.length || clueClosing}>Undo last action</button>
+          <div className="action-history" aria-live="polite">
+            <strong>Recent</strong>
+            {history.length ? history.slice(0, 3).map((entry) => <span key={entry.id}>{entry.label}</span>) : <span>No gameplay actions yet</span>}
+          </div>
+        </div>
+        <div className="toolbar-setup setup-control">
+          <label className="timer-option"><input type="checkbox" checked={timerEnabled} onChange={(event) => setTimerEnabled(event.target.checked)} /> Question timer</label>
+          <label className="duration-option"><span>Seconds</span><input type="number" min="5" max="300" value={timerDuration} onChange={(event) => {
+            const duration = Math.max(5, Math.min(300, Number(event.target.value) || 5))
+            setTimerDuration(duration)
+            setTimeLeft(duration)
+            setTimerRunning(false)
+          }} /></label>
+          <label className="timer-option"><input type="checkbox" checked={timerWarning} onChange={(event) => setTimerWarning(event.target.checked)} /> Warning sound</label>
+          <details className="shortcut-help">
+            <summary>Shortcuts</summary>
+            <div><kbd>A</kbd> Answer <kbd>B</kbd> Board <kbd>Space</kbd> Timer <kbd>T</kbd> Reset timer <kbd>⌘/Ctrl Z</kbd> Undo <kbd>P</kbd> Present</div>
+          </details>
+          <button className="reset-progress" onClick={resetSavedProgress}>Reset saved progress</button>
+        </div>
+      </section>
 
       <section className="players-section" aria-label="Players">
         <div className="section-label">
           <span>{theme === 'jeopardy' ? 'CONTESTANTS' : 'FIGHTERS'}</span>
           <div className="player-count">
-            <button onClick={removePlayer} disabled={players.length <= 2} aria-label="Remove player"><Icon name="minus" size={17} /></button>
+            <button onClick={removePlayer} disabled={players.length <= 2 || presentationMode} aria-label="Remove player"><Icon name="minus" size={17} /></button>
             <strong>{players.length}</strong>
-            <button onClick={addPlayer} disabled={players.length >= 8} aria-label="Add player"><Icon name="plus" size={17} /></button>
+            <button onClick={addPlayer} disabled={players.length >= 8 || presentationMode} aria-label="Add player"><Icon name="plus" size={17} /></button>
           </div>
         </div>
         <div className={`players-list ${players.length >= 7 ? 'crowded' : ''}`}>
@@ -293,10 +527,10 @@ export default function App() {
             <article className={`player-card ${player.score === leader && player.score !== 0 ? 'leading' : ''}`} key={player.id} style={{ '--player': avatarColors[index % avatarColors.length] } as React.CSSProperties}>
               <label className="avatar-upload" title="Change profile picture">
                 <Avatar player={player} />
-                <input type="file" accept="image/*" onChange={(event) => uploadAvatar(player.id, event)} />
+                <input type="file" accept="image/*" disabled={presentationMode} onChange={(event) => uploadAvatar(player.id, event)} />
               </label>
               <div className="player-info">
-                <input aria-label={`Player ${index + 1} name`} value={player.name} onChange={(event) => updatePlayer(player.id, { name: event.target.value })} />
+                <input aria-label={`Player ${index + 1} name`} value={player.name} readOnly={presentationMode} onChange={(event) => updatePlayer(player.id, { name: event.target.value })} />
                 <div className={`score ${player.score < 0 ? 'negative' : ''}`}>{player.score < 0 ? '−' : ''}${Math.abs(player.score).toLocaleString()}</div>
               </div>
             </article>
@@ -337,10 +571,18 @@ export default function App() {
 
       {activeClue && currentClue && (
         <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && closeClue()}>
-          <section className="clue-modal modal-card" role="dialog" aria-modal="true" aria-labelledby="clue-heading">
-            <button className="icon-button close-button" onClick={() => closeClue()} aria-label="Close"><Icon name="close" /></button>
+          <section className={`clue-modal modal-card ${answerVisible ? 'answer-visible' : ''} ${clueClosing ? 'clue-closing' : ''}`} role="dialog" aria-modal="true" aria-labelledby="clue-heading">
+            <button className="icon-button close-button" onClick={() => closeClue()} disabled={clueClosing} aria-label="Close"><Icon name="close" /></button>
             <div className="modal-stripe" />
             <div className="clue-meta"><span>{categories[activeClue.category].name}</span><strong>${currentValue}</strong></div>
+            {timerEnabled && (
+              <div className={`question-timer ${timeLeft <= 5 ? 'timer-warning' : ''}`}>
+                <strong aria-live="polite">{timeLeft}s</strong>
+                <div className="timer-track"><i style={{ width: `${Math.max(0, Math.min(100, (timeLeft / timerDuration) * 100))}%` }} /></div>
+                <button onClick={() => timeLeft === 0 ? resetQuestionTimer() : setTimerRunning((current) => !current)}>{timeLeft === 0 ? 'Reset' : timerRunning ? 'Pause' : timeLeft === timerDuration ? 'Start' : 'Resume'}</button>
+                <button onClick={resetQuestionTimer}>Reset</button>
+              </div>
+            )}
             <div className="clue-content">
               <span className="eyebrow">QUESTION</span>
               <h2 id="clue-heading">{currentClue.question}</h2>
@@ -359,13 +601,13 @@ export default function App() {
                       <Avatar player={player} />
                       <span>{player.name || 'Player'}</span>
                       <div>
-                        <button className="miss" onClick={() => scorePlayer(player.id, -currentValue)} aria-label={`Deduct from ${player.name}`}><Icon name="minus" size={16} /></button>
-                        <button className="correct" onClick={() => scorePlayer(player.id, currentValue)} aria-label={`Award to ${player.name}`}><Icon name="check" size={16} /></button>
+                        <button className="miss" disabled={clueClosing} onClick={() => scorePlayer(player.id, -currentValue)} aria-label={`Deduct from ${player.name}`}><Icon name="minus" size={16} /></button>
+                        <button className="correct" disabled={clueClosing} onClick={() => scorePlayer(player.id, currentValue)} aria-label={`Award to ${player.name}`}><Icon name="check" size={16} /></button>
                       </div>
                     </div>
                   ))}
                 </div>
-                <button className="skip-link" onClick={() => closeClue(true)}>No one — clear this clue</button>
+                <button className="skip-link" disabled={clueClosing} onClick={() => closeClue(true)}>No one — clear this clue</button>
               </div>
             )}
           </section>
