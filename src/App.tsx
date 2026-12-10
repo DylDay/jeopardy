@@ -63,7 +63,8 @@ function loadProgress(): SavedProgress | null {
       && value.categories.every((category: Category) => typeof category?.name === 'string' && Array.isArray(category.clues))
     const validPlayers = Array.isArray(value?.players) && value.players.length >= 2
       && value.players.every((player: Player) => typeof player?.id === 'number' && typeof player?.score === 'number')
-    if (value?.version !== 1 || !validCategories || !validPlayers || !Array.isArray(value.played) || !Array.isArray(value.clueValues)) return null
+    const validTimer = value?.timerDuration === undefined || (Number.isSafeInteger(value.timerDuration) && value.timerDuration > 0)
+    if (value?.version !== 1 || !validCategories || !validPlayers || !validTimer || !Array.isArray(value.played) || !Array.isArray(value.clueValues)) return null
     return value
   } catch {
     return null
@@ -136,6 +137,8 @@ export default function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([])
   const [timerEnabled, setTimerEnabled] = useState(() => restoredProgress?.timerEnabled ?? false)
   const [timerDuration, setTimerDuration] = useState(() => restoredProgress?.timerDuration || 30)
+  const [timerDurationInput, setTimerDurationInput] = useState(() => String(restoredProgress?.timerDuration || 30))
+  const [timerError, setTimerError] = useState('')
   const [timerWarning, setTimerWarning] = useState(() => restoredProgress?.timerWarning ?? true)
   const [timeLeft, setTimeLeft] = useState(() => restoredProgress?.timerDuration || 30)
   const [timerRunning, setTimerRunning] = useState(false)
@@ -188,9 +191,23 @@ export default function App() {
     }
   }
 
+  function commitTimerDuration() {
+    const value = Number(timerDurationInput)
+    if (!/^\d+$/.test(timerDurationInput.trim()) || !Number.isSafeInteger(value) || value <= 0) {
+      setTimerError('Enter a positive whole number of seconds.')
+      return null
+    }
+    setTimerError('')
+    setTimerDuration(value)
+    setTimeLeft(value)
+    return value
+  }
+
   function resetQuestionTimer() {
+    const duration = commitTimerDuration()
+    if (duration === null) return
     setTimerRunning(false)
-    setTimeLeft(timerDuration)
+    setTimeLeft(duration)
   }
 
   function selectClue(category: number, clue: number) {
@@ -203,7 +220,12 @@ export default function App() {
     setClueClosing(false)
     closingRef.current = false
     setTimerRunning(false)
-    setTimeLeft(timerDuration)
+    if (timerEnabled) {
+      const duration = commitTimerDuration()
+      if (duration === null) setTimerEnabled(false)
+    } else {
+      setTimeLeft(timerDuration)
+    }
   }
 
   function closeClue(markPlayed = false, addHistory = true) {
@@ -497,13 +519,22 @@ export default function App() {
           </div>
         </div>
         <div className="toolbar-setup setup-control">
-          <label className="timer-option"><input type="checkbox" checked={timerEnabled} onChange={(event) => setTimerEnabled(event.target.checked)} /> Question timer</label>
-          <label className="duration-option"><span>Seconds</span><input type="number" min="5" max="300" value={timerDuration} onChange={(event) => {
-            const duration = Math.max(5, Math.min(300, Number(event.target.value) || 5))
-            setTimerDuration(duration)
-            setTimeLeft(duration)
+          <label className="timer-option"><input type="checkbox" checked={timerEnabled} onChange={(event) => {
+            if (!event.target.checked) {
+              setTimerEnabled(false)
+              setTimerRunning(false)
+              return
+            }
+            if (commitTimerDuration() !== null) setTimerEnabled(true)
+          }} /> Question timer</label>
+          <label className="duration-option"><span>Seconds</span><input type="number" min="1" step="1" value={timerDurationInput} aria-invalid={Boolean(timerError)} onChange={(event) => {
+            setTimerDurationInput(event.target.value)
+            setTimerError('')
+          }} onBlur={() => {
             setTimerRunning(false)
+            if (commitTimerDuration() === null) setTimerEnabled(false)
           }} /></label>
+          {timerError && <span className="timer-error" role="alert">{timerError}</span>}
           <label className="timer-option"><input type="checkbox" checked={timerWarning} onChange={(event) => setTimerWarning(event.target.checked)} /> Warning sound</label>
           <details className="shortcut-help">
             <summary>Shortcuts</summary>
@@ -540,7 +571,7 @@ export default function App() {
 
       <section className="board-wrap">
         <div className="board-heading">
-          <div><span className="live-dot" /> MAIN BOARD</div>
+          <div>MAIN BOARD</div>
           <span>{played.size} / 30 CLUES PLAYED</span>
         </div>
         <div className="board" style={{ gridTemplateColumns: `repeat(${categories.length}, minmax(120px, 1fr))` }}>
